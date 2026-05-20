@@ -92,6 +92,7 @@ type tokenAuthenticator struct {
 	extTokenStore       *exttokenstore.SystemStore
 	keyGetter           publicKeyGetter
 	oidcClientCache     mgmtcontrollers.OIDCClientCache
+	externalAuth        *externalJWTAuthenticator
 }
 
 // ToAuthMiddleware converts an Authenticator to an auth.Middleware.
@@ -144,6 +145,14 @@ func NewAuthenticator(ctx context.Context, clusterRouter ClusterRouter, mgmtCtx 
 		authenticator.keyGetter = provider.NewOIDCKeyClient(mgmtCtx.Wrangler.Core.Secret().Cache())
 		authenticator.oidcClientCache = mgmtCtx.Wrangler.Mgmt.OIDCClient().Cache()
 	}
+	// Always initialize external JWT authenticator for accepting tokens from external OIDC providers
+	authenticator.externalAuth = newExternalJWTAuthenticator(
+		ctx,
+		mgmtCtx.Management.AuthConfigs(""),
+		mgmtCtx.UserManager,
+		tokens.NewManager(mgmtCtx.Wrangler),
+		mgmtCtx.Management.UserAttributes(""),
+	)
 
 	return authenticator
 }
@@ -364,28 +373,38 @@ func (a *tokenAuthenticator) TokenFromRequest(req *http.Request) (accessor.Token
 	var tokenClaims *authorizationTokenClaims
 	tokenName, tokenKey := tokens.SplitTokenParts(tokenAuthValue)
 	if tokenName == "" || tokenKey == "" {
-		if !features.OIDCProvider.Enabled() {
-			return nil, ErrMustAuthenticate
-		}
-
 		logrus.Debug("Could not parse tokenName and tokenKey from request - attempting JWT authentication")
-		claims, err := a.parseTokenFromJWT(tokenAuthValue)
-		if err != nil {
-			logrus.Debugf("TokenFromRequest failed to parse JWT for %s: %s", req.URL, err)
-			return nil, ErrMustAuthenticate
+
+		// First try to parse as Rancher OIDC JWT (requires OIDCProvider feature)
+		if features.OIDCProvider.Enabled() {
+			claims, err := a.parseTokenFromJWT(tokenAuthValue)
+			if err == nil {
+				obj, exists, err := a.tokenIndexer.GetByKey(claims.Token)
+				if err == nil && exists {
+					token := obj.(*apiv3.Token)
+					tokenClaims = claims
+					tokenName, tokenKey = token.Name, token.Token
+					logrus.Debug("Parsed tokenName and TokenKey from Rancher JWT")
+				} else if err != nil {
+					logrus.Errorf("Unknown token in OAuth Token: %s", claims.Token)
+				}
+			}
 		}
 
-		obj, exists, err := a.tokenIndexer.GetByKey(claims.Token)
-		if err != nil || !exists {
-			logrus.Errorf("Unknown token in OAuth Token: %s", claims.Token)
+		// If still no valid tokenName/tokenKey, try external JWT authentication
+		if tokenName == "" || tokenKey == "" {
+			if a.externalAuth != nil {
+				logrus.Debug("Attempting external JWT authentication")
+				extToken, extErr := a.externalAuth.getTokenAccessorFromExternalJWT(tokenAuthValue, req)
+				if extErr != nil {
+					logrus.Debugf("External JWT authentication failed: %v", extErr)
+					return nil, ErrMustAuthenticate
+				}
+				logrus.Debug("Successfully authenticated with external JWT")
+				return extToken, nil
+			}
 			return nil, ErrMustAuthenticate
 		}
-
-		token := obj.(*apiv3.Token)
-
-		tokenClaims = claims
-		tokenName, tokenKey = token.Name, token.Token
-		logrus.Debug("Parsed tokenName and TokenKey from JWT")
 	}
 
 	logrus.Debugf("TokenFromRequest: Using tokenName %q", tokenName)

@@ -732,6 +732,16 @@ type OIDCConfig struct {
 	// RancherAPIHost should be the base URL for accessing Rancher through the
 	// web. e.g. https://rancher.example.com.
 	RancherAPIHost string `json:"rancherApiHost"`
+
+	// AcceptExternalJWT when true, allows this OIDC provider to accept externally
+	// issued JWT tokens for authentication without requiring the OAuth2 authorization
+	// code flow. The JWT will be validated against the provider's JWKS and exchanged
+	// for a Rancher-native token.
+	AcceptExternalJWT bool `json:"acceptExternalJWT,omitempty"`
+
+	// ExternalJWTUserClaim specifies which JWT claim to use as the unique user
+	// identifier when accepting external JWTs. Defaults to "sub" if not specified.
+	ExternalJWTUserClaim string `json:"externalJWTUserClaim,omitempty"`
 }
 
 type OIDCTestOutput struct {

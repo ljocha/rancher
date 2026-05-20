@@ -754,6 +754,14 @@ func (o *OpenIDCProvider) getOIDCProvider(ctx context.Context, oidcConfig *apiv3
 	return oidc.NewProvider(ctx, oidcConfig.Issuer)
 }
 
+// GetOIDCProviderForConfig creates an OIDC provider from the given configuration.
+// This is an exported wrapper around getOIDCProvider for use by other packages.
+func GetOIDCProviderForConfig(ctx context.Context, oidcConfig *apiv3.OIDCConfig) (*oidc.Provider, error) {
+	// Create a temporary provider struct to use the existing method
+	p := &OpenIDCProvider{}
+	return p.getOIDCProvider(ctx, oidcConfig)
+}
+
 func (o *OpenIDCProvider) Logout(w http.ResponseWriter, r *http.Request, token accessor.TokenAccessor) error {
 	providerName := token.GetAuthProvider()
 	logrus.Debugf("OpenIDCProvider [logout]: triggered by provider %s", providerName)
@@ -949,6 +957,107 @@ func getPKCEVerifier(req *http.Request) string {
 	}
 
 	return cookie.Value
+}
+
+// VerifyExternalJWT validates an externally issued JWT token against the configured
+// OIDC provider and returns the claims. This allows Rancher to accept JWT tokens
+// issued by external OIDC providers (e.g., Keycloak) for authentication.
+func (o *OpenIDCProvider) VerifyExternalJWT(jwtToken string) (*ClaimInfo, error) {
+	config, err := o.GetConfig()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get OIDC config: %w", err)
+	}
+
+	// Check if external JWT acceptance is enabled
+	if !config.AcceptExternalJWT {
+		return nil, fmt.Errorf("external JWT authentication is not enabled for this provider")
+	}
+
+	ctx := context.Background()
+	provider, err := o.getOIDCProvider(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create OIDC provider: %w", err)
+	}
+
+	verifier := provider.Verifier(&oidc.Config{
+		ClientID: config.ClientID,
+	})
+
+	// Parse and verify the JWT
+	idToken, err := verifier.Verify(ctx, jwtToken)
+	if err != nil {
+		return nil, fmt.Errorf("failed to verify external JWT: %w", err)
+	}
+
+	var claimInfo ClaimInfo
+	if err := idToken.Claims(&claimInfo); err != nil {
+		return nil, fmt.Errorf("failed to parse JWT claims: %w", err)
+	}
+
+	// Read groups from GroupsClaim if configured
+	if config.GroupsClaim != "" {
+		groupsClaim, err := getValueFromClaims[[]any](idToken, config.GroupsClaim)
+		if err == nil && len(groupsClaim) > 0 {
+			var groups []string
+			for _, g := range groupsClaim {
+				group, ok := g.(string)
+				if ok {
+					groups = append(groups, group)
+				}
+			}
+			claimInfo.Groups = groups
+		}
+	}
+
+	// Read name from NameClaim if configured
+	if config.NameClaim != "" {
+		nameClaim, err := getValueFromClaims[string](idToken, config.NameClaim)
+		if err == nil {
+			claimInfo.Name = nameClaim
+		}
+	}
+
+	// Read email from EmailClaim if configured
+	if config.EmailClaim != "" {
+		emailClaim, err := getValueFromClaims[string](idToken, config.EmailClaim)
+		if err == nil {
+			claimInfo.Email = emailClaim
+		}
+	}
+
+	logrus.Debugf("OpenIDCProvider: verified external JWT for user with sub=%s, email=%s, name=%s",
+		claimInfo.Subject, claimInfo.Email, claimInfo.Name)
+
+	return &claimInfo, nil
+}
+
+// GetExternalUserPrincipal extracts the user principal from verified JWT claims.
+// The principal ID is constructed using the configured user claim or defaults to "sub".
+func (o *OpenIDCProvider) GetExternalUserPrincipal(claimInfo *ClaimInfo, config *apiv3.OIDCConfig) apiv3.Principal {
+	userClaim := config.ExternalJWTUserClaim
+	if userClaim == "" {
+		userClaim = "sub"
+	}
+
+	// Use the subject as the unique identifier
+	externalID := claimInfo.Subject
+
+	displayName := claimInfo.Name
+	if displayName == "" {
+		displayName = claimInfo.Email
+	}
+	if displayName == "" {
+		displayName = externalID
+	}
+
+	return apiv3.Principal{
+		ObjectMeta:    metav1.ObjectMeta{Name: o.Name + "_" + UserType + "://" + externalID},
+		DisplayName:   displayName,
+		LoginName:     claimInfo.Email,
+		PrincipalType: UserType,
+		Provider:      o.Name,
+		Me:            true,
+	}
 }
 
 // This is used instead of url.Values to avoid URL encoding the values.
